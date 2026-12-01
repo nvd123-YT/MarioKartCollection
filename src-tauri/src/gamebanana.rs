@@ -18,6 +18,9 @@ use std::time::Duration;
 
 const API: &str = "https://gamebanana.com/apiv11";
 
+// MK7 accepts ordinary LayeredFS packages. CTGP .chpack archives and .3gx plugins use their
+// own loaders and are deliberately not represented by this installer.
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Loader {
@@ -26,6 +29,9 @@ pub enum Loader {
     Otr,
     /// The game's user folder's name (in AppData\Roaming on Windows).
     Hmm { user: String },
+    /// Nintendo 3DS LayeredFS: the game's data folder and every regional title ID it supports.
+    /// Each installed mod is kept in its own directory and has an enabled marker the game reads.
+    LayeredFs { data: String, title_ids: Vec<u64> },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -49,6 +55,19 @@ pub fn source(id: &str, entry: &Value) -> Option<Source> {
             "otr" => Loader::Otr,
             "hmm" if ok_name(&s("user")) => Loader::Hmm { user: s("user") },
             "nrm" if ok_name(&s("data")) => Loader::Nrm { data: s("data") },
+            "layeredfs" if ok_name(&s("data")) => {
+                let raw = m.get("title_ids").and_then(Value::as_array)?;
+                if raw.is_empty() || raw.len() > 16 {
+                    return None;
+                }
+                let mut title_ids: Vec<u64> = raw.iter().filter_map(Value::as_u64).collect();
+                title_ids.sort_unstable();
+                title_ids.dedup();
+                if title_ids.len() != raw.len() || title_ids.iter().any(|id| *id == 0) {
+                    return None;
+                }
+                Loader::LayeredFs { data: s("data"), title_ids }
+            }
             _ => return None,
         };
         return Some(Source { game, loader });
@@ -497,6 +516,7 @@ pub fn mods_dir(loader: &Loader, install: &Path, exe_dir: &Path) -> PathBuf {
     match loader {
         Loader::Nrm { data } => crate::mods::mods_dir(install, data),
         Loader::Otr | Loader::Hmm { .. } => exe_dir.join("mods"),
+        Loader::LayeredFs { data, .. } => dirs::data_dir().unwrap_or_else(|| install.to_path_buf()).join(data).join("mods"),
     }
 }
 
@@ -516,6 +536,199 @@ pub fn hmm_roots(unpacked: &Path) -> Vec<(PathBuf, String, String)> {
         let label = r.strip_prefix(unpacked).ok().map(|p| p.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect::<Vec<_>>().join(" / ")).filter(|s| !s.is_empty()).unwrap_or_else(|| ".".into());
         (r, n, label)
     }).collect()
+}
+
+
+/// The marker the game checks before applying an installed LayeredFS package.
+const LAYEREDFS_ENABLED: &str = ".recomplauncher-enabled";
+
+fn collect_dirs(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 12 {
+        return;
+    }
+    out.push(dir.to_path_buf());
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            collect_dirs(&entry.path(), depth + 1, out);
+        }
+    }
+}
+
+/// A directory the Mario Kart 7 runtime can actually apply as a LayeredFS overlay.
+fn is_layeredfs_root(dir: &Path) -> bool {
+    ["romfs", "romfs_ext", "exefs"].iter().any(|name| dir.join(name).is_dir())
+        || ["code.bin", "code.ips", "code.bps", "exheader.bin"].iter().any(|name| dir.join(name).is_file())
+}
+
+/// The outermost supported LayeredFS roots in an archive. Multiple roots are offered as variants,
+/// rather than guessing which region or release the player intended.
+fn layeredfs_roots(unpacked: &Path) -> Vec<(PathBuf, String)> {
+    let mut dirs = Vec::new();
+    collect_dirs(unpacked, 0, &mut dirs);
+    let mut roots: Vec<PathBuf> = dirs.into_iter().filter(|dir| is_layeredfs_root(dir)).collect();
+    roots.sort();
+    let all = roots.clone();
+    roots.retain(|root| !all.iter().any(|outer| outer != root && root.starts_with(outer)));
+    roots.into_iter().map(|root| {
+        let label = root.strip_prefix(unpacked).ok()
+            .map(|path| path.components().map(|part| part.as_os_str().to_string_lossy().to_string()).collect::<Vec<_>>().join(" / "))
+            .filter(|label| !label.is_empty())
+            .unwrap_or_else(|| ".".into());
+        (root, label)
+    }).collect()
+}
+
+/// Resolve a remembered mod path, accepting only one title-ID directory and one safe folder name.
+fn layeredfs_path(loader: &Loader, mods: &Path, relative: &str) -> Option<PathBuf> {
+    let Loader::LayeredFs { title_ids, .. } = loader else { return None };
+    let (title, folder) = relative.split_once('/')?;
+    if folder.is_empty() || folder == "." || folder == ".." || folder.contains(['/', '\\']) {
+        return None;
+    }
+    let id = u64::from_str_radix(title, 16).ok()?;
+    title_ids.contains(&id).then(|| mods.join(format!("{id:016X}")).join(folder))
+}
+
+/// Install a LayeredFS package to each region the recomp supports. Stage every copy before
+/// replacing an earlier version, so a failed extraction never leaves only some regions updated.
+fn install_layeredfs(
+    mods: &Path,
+    title_ids: &[u64],
+    root: &Path,
+    folder: &str,
+    mod_id: u64,
+    owned: &[String],
+) -> Result<Vec<String>, Error> {
+    // An update keeps the player's choice: updating a disabled mod does not silently turn it
+    // back on. New installs start enabled.
+    let previously_disabled = !owned.is_empty() && owned.iter().all(|reference| {
+        let Some(relative) = reference.strip_prefix("dir:") else { return false };
+        let Some((title, folder)) = relative.split_once('/') else { return false };
+        let Ok(id) = u64::from_str_radix(title, 16) else { return false };
+        if !title_ids.contains(&id) || folder.is_empty() || folder.contains(['/', '\\']) {
+            return false;
+        }
+        let old = mods.join(format!("{id:016X}")).join(folder);
+        old.is_dir() && !old.join(LAYEREDFS_ENABLED).is_file()
+    });
+    let mut staged: Vec<(PathBuf, PathBuf, Option<PathBuf>, String)> = Vec::new();
+    for title_id in title_ids {
+        let title = format!("{title_id:016X}");
+        let reference = format!("dir:{title}/{folder}");
+        let parent = mods.join(&title);
+        let dest = parent.join(folder);
+        if dest.exists() && !owned.contains(&reference) {
+            for (stage, _, _, _) in &staged {
+                let _ = std::fs::remove_dir_all(stage);
+            }
+            return Err(Error::Msg(format!("A folder for this mod already exists for title {title}. It was not overwritten.")));
+        }
+        std::fs::create_dir_all(&parent)?;
+        let stage = parent.join(format!(".recomplauncher-{mod_id}-{title}.part"));
+        let backup = parent.join(format!(".recomplauncher-{mod_id}-{title}.backup"));
+        if backup.exists() {
+            for (stage, _, _, _) in &staged {
+                let _ = std::fs::remove_dir_all(stage);
+            }
+            return Err(Error::Msg(format!("A previous interrupted update left {} in place. Move it out of the mods folder before trying again.", backup.display())));
+        }
+        let _ = std::fs::remove_dir_all(&stage);
+        if let Err(error) = copy_dir(root, &stage, 0) {
+            let _ = std::fs::remove_dir_all(&stage);
+            for (stage, _, _, _) in &staged {
+                let _ = std::fs::remove_dir_all(stage);
+            }
+            return Err(error.into());
+        }
+        if !previously_disabled {
+            if let Err(error) = std::fs::write(stage.join(LAYEREDFS_ENABLED), b"enabled") {
+                let _ = std::fs::remove_dir_all(&stage);
+                for (stage, _, _, _) in &staged {
+                    let _ = std::fs::remove_dir_all(stage);
+                }
+                return Err(error.into());
+            }
+        }
+        staged.push((stage, dest, dest.exists().then_some(backup), reference));
+    }
+
+    let mut committed: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+    for (stage, dest, backup, _) in &staged {
+        if let Some(backup) = backup {
+            if let Err(error) = std::fs::rename(dest, backup) {
+                rollback_layeredfs(&committed);
+                for (pending, _, _, _) in &staged {
+                    let _ = std::fs::remove_dir_all(pending);
+                }
+                return Err(error.into());
+            }
+        }
+        if let Err(error) = std::fs::rename(stage, dest) {
+            if let Some(backup) = backup {
+                let _ = std::fs::rename(backup, dest);
+            }
+            rollback_layeredfs(&committed);
+            for (pending, _, _, _) in &staged {
+                let _ = std::fs::remove_dir_all(pending);
+            }
+            return Err(error.into());
+        }
+        committed.push((dest.clone(), backup.clone()));
+    }
+    for (_, backup) in committed {
+        if let Some(backup) = backup {
+            let _ = std::fs::remove_dir_all(backup);
+        }
+    }
+    Ok(staged.into_iter().map(|(_, _, _, reference)| reference).collect())
+}
+
+/// Undo a partially committed set of regional mod folders.
+fn rollback_layeredfs(committed: &[(PathBuf, Option<PathBuf>)]) {
+    for (dest, backup) in committed.iter().rev() {
+        let _ = std::fs::remove_dir_all(dest);
+        if let Some(backup) = backup {
+            let _ = std::fs::rename(backup, dest);
+        }
+    }
+}
+
+/// Turn a LayeredFS mod on or off without deleting its installed files.
+pub fn set_layeredfs_enabled(loader: &Loader, install: &Path, exe_dir: &Path, files: &[String], enabled: bool) -> Result<(), Error> {
+    if !matches!(loader, Loader::LayeredFs { .. }) {
+        return Err(Error::Msg("Per-mod switches are only available for LayeredFS games.".into()));
+    }
+    let mods = mods_dir(loader, install, exe_dir);
+    let paths: Vec<PathBuf> = files.iter().filter_map(|file| file.strip_prefix("dir:"))
+        .map(|relative| layeredfs_path(loader, &mods, relative).ok_or_else(|| Error::Msg("The installed mod path is invalid.".into())))
+        .collect::<Result<_, _>>()?;
+    if paths.is_empty() || paths.iter().any(|path| !path.is_dir()) {
+        return Err(Error::Msg("The installed mod files are missing. Remove and install the mod again.".into()));
+    }
+    for path in paths {
+        let marker = path.join(LAYEREDFS_ENABLED);
+        if enabled {
+            let temporary = path.join(".recomplauncher-enabled.part");
+            std::fs::write(&temporary, b"enabled")?;
+            std::fs::rename(&temporary, &marker)?;
+        } else if marker.exists() {
+            std::fs::remove_file(&marker)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether all region folders recorded for this LayeredFS mod are currently enabled.
+pub fn layeredfs_enabled(loader: &Loader, install: &Path, exe_dir: &Path, files: &[String]) -> bool {
+    if !matches!(loader, Loader::LayeredFs { .. }) {
+        return true;
+    }
+    let mods = mods_dir(loader, install, exe_dir);
+    let paths: Vec<PathBuf> = files.iter().filter_map(|file| file.strip_prefix("dir:"))
+        .filter_map(|relative| layeredfs_path(loader, &mods, relative))
+        .collect();
+    !paths.is_empty() && paths.iter().all(|path| path.is_dir() && path.join(LAYEREDFS_ENABLED).is_file())
 }
 
 /// Put an unpacked mod where the game reads it. Returns what to remember for taking it out again:
@@ -551,6 +764,22 @@ pub fn install(loader: &Loader, unpacked: &Path, install: &Path, exe_dir: &Path,
                 }
             }
             Ok(out)
+        }
+        Loader::LayeredFs { title_ids, .. } => {
+            let roots = layeredfs_roots(unpacked);
+            if roots.is_empty() {
+                return Err(Error::Msg("This download isn't a supported Mario Kart 7 LayeredFS mod. It must contain romfs/, romfs_ext/, exefs/, code.bin, code.ips, code.bps or exheader.bin. CTGP .chpack files and .3gx plugins need their separate installers.".into()));
+            }
+            let (root, _label) = if roots.len() == 1 {
+                roots[0].clone()
+            } else {
+                match variant.and_then(|value| roots.iter().find(|candidate| candidate.1 == value)) {
+                    Some(candidate) => candidate.clone(),
+                    None => return Err(Error::Msg(format!("variants:{}", serde_json::to_string(&roots.iter().map(|candidate| &candidate.1).collect::<Vec<_>>()).unwrap_or_default()))),
+                }
+            };
+            let folder = format!("{} ({id})", folder_name(name, id));
+            install_layeredfs(&mods, title_ids, &root, &folder, id, owned)
         }
         Loader::Hmm { user } => {
             let roots = hmm_roots(unpacked);
@@ -595,7 +824,11 @@ pub fn remove(loader: &Loader, install: &Path, exe_dir: &Path, id: u64, files: &
     let mods = mods_dir(loader, install, exe_dir);
     for f in files.iter().filter(|f| !keep.contains(f)) {
         if let Some(d) = f.strip_prefix("dir:") {
-            if !d.is_empty() && !d.contains(['/', '\\']) && d != "." && d != ".." {
+            if matches!(loader, Loader::LayeredFs { .. }) {
+                if let Some(path) = layeredfs_path(loader, &mods, d) {
+                    let _ = std::fs::remove_dir_all(path);
+                }
+            } else if !d.is_empty() && !d.contains(['/', '\\']) && d != "." && d != ".." {
                 let _ = std::fs::remove_dir_all(mods.join(d));
             }
         } else if !f.is_empty() && !f.contains(['/', '\\']) && f != "." && f != ".." {
@@ -787,6 +1020,16 @@ mod tests {
         assert_eq!(source("unleashedrecomp", &Value::Null).unwrap().game, 21975);
         assert_eq!(source("shipwright", &Value::Null).unwrap().loader, Loader::Otr);
         assert!(source("fifa", &Value::Null).is_none());
+        let layered = serde_json::json!({"mods": {
+            "gamebanana": 5955, "loader": "layeredfs", "data": "mario-kart-7",
+            "title_ids": [0x0004000000030800u64, 0x0004000000030700u64]
+        }});
+        assert!(matches!(source("mk7", &layered).unwrap().loader, Loader::LayeredFs { .. }));
+        let bad_layered = serde_json::json!({"mods": {
+            "gamebanana": 5955, "loader": "layeredfs", "data": "mario-kart-7",
+            "title_ids": [0x0004000000030800u64, 0x0004000000030800u64]
+        }});
+        assert!(source("mk7", &bad_layered).is_none());
         let e = serde_json::json!({"mods": {"gamebanana": 99, "loader": "hmm", "user": "MyRecomp"}});
         assert_eq!(source("x", &e).unwrap().loader, Loader::Hmm { user: "MyRecomp".into() });
         let bad = serde_json::json!({"mods": {"gamebanana": 99, "loader": "hmm", "user": "../x"}});
@@ -931,6 +1174,45 @@ mod tests {
         let mut found = vec![];
         walk(&d.join("out"), &mut found, 0);
         assert!(!found.is_empty());
+    }
+
+ 
+    #[test]
+    fn installs_and_toggles_layeredfs_mods_for_each_title() {
+        let d = tmp("layeredfs");
+        let game = d.join("game");
+        std::fs::create_dir_all(&game).unwrap();
+        let unpacked = d.join("unpacked");
+        std::fs::create_dir_all(unpacked.join("Pack/romfs/Data")).unwrap();
+        std::fs::write(unpacked.join("Pack/romfs/Data/model.bin"), b"custom").unwrap();
+
+        let data = format!("rl-layeredfs-test-{}", std::process::id());
+        let loader = Loader::LayeredFs { data: data.clone(), title_ids: vec![0x0004000000030800, 0x0004000000030700] };
+        let mods = mods_dir(&loader, &game, &game);
+        let files = install(&loader, &unpacked, &game, &game, "Test Mod", 123, &[], None).unwrap();
+        assert_eq!(files.len(), 2);
+        assert!(layeredfs_enabled(&loader, &game, &game, &files));
+        let paths: Vec<PathBuf> = files.iter().filter_map(|f| {
+            let relative = f.strip_prefix("dir:")?;
+            layeredfs_path(&loader, &mods, relative)
+        }).collect();
+        assert_eq!(paths.len(), 2);
+        assert!(paths.iter().all(|p| p.join("romfs/Data/model.bin").is_file()));
+
+        set_layeredfs_enabled(&loader, &game, &game, &files, false).unwrap();
+        assert!(!layeredfs_enabled(&loader, &game, &game, &files));
+        assert!(paths.iter().all(|p| p.is_dir() && !p.join(LAYEREDFS_ENABLED).exists()));
+
+        // Updating the archive keeps a deliberate disabled state.
+        install(&loader, &unpacked, &game, &game, "Test Mod", 123, &files, None).unwrap();
+        assert!(!layeredfs_enabled(&loader, &game, &game, &files));
+
+        set_layeredfs_enabled(&loader, &game, &game, &files, true).unwrap();
+        assert!(layeredfs_enabled(&loader, &game, &game, &files));
+        remove(&loader, &game, &game, 123, &files, &[]);
+        assert!(paths.iter().all(|p| !p.exists()));
+        let _ = std::fs::remove_dir_all(dirs::data_dir().unwrap_or_else(|| game.clone()).join(data));
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

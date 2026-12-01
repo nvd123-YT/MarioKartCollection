@@ -84,12 +84,17 @@ pub struct ModRec {
     pub full: String,
     pub name: String,
     pub version: String,
-    /// The files it put in the mods folder (names only).
+    /// The files or installed folder paths it put in the mods directory.
     pub files: Vec<String>,
     /// Put in because another mod needed it.
     #[serde(default)]
     pub dep: bool,
+    /// Whether the game currently applies this mod. Older library records default to on.
+    #[serde(default = "yes")]
+    pub enabled: bool,
 }
+
+fn yes() -> bool { true }
 
 fn tidy(s: &str) -> String {
     s.replace('_', " ")

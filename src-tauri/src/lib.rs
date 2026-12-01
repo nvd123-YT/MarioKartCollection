@@ -7936,6 +7936,8 @@ struct ModsState {
     community: String,
     /// The game's id on GameBanana, when it has a page there.
     gamebanana: u64,
+    /// This game has independent per-mod LayeredFS switches.
+    layeredfs: bool,
     dir: PathBuf,
     installed: Vec<mods::ModRec>,
     /// Mods in the folder put there by hand.
@@ -7954,8 +7956,9 @@ async fn mods_state(st: State<'_, App>, id: String) -> Res<Option<ModsState>> {
     }
     let community = ts.as_ref().map(|s| s.community.clone()).unwrap_or_default();
     let gamebanana = gb.as_ref().map(|s| s.game).unwrap_or(0);
+    let layeredfs = gb.as_ref().is_some_and(|source| matches!(&source.loader, gamebanana::Loader::LayeredFs { .. }));
     let g = st.lib.lock().unwrap().installed.get(&id).cloned();
-    let Some(g) = g else { return Ok(Some(ModsState { community, gamebanana, dir: PathBuf::new(), installed: vec![], others: vec![] })) };
+    let Some(g) = g else { return Ok(Some(ModsState { community, gamebanana, layeredfs, dir: PathBuf::new(), installed: vec![], others: vec![] })) };
     let exe_dir = g.exe.as_ref().and_then(|e| g.path.join(e).parent().map(Path::to_path_buf)).unwrap_or_else(|| g.path.clone());
     let dir = match (&ts, &gb) {
         (Some(t), _) => mods::mods_dir(&g.path, &t.data),
@@ -7969,8 +7972,17 @@ async fn mods_state(st: State<'_, App>, id: String) -> Res<Option<ModsState>> {
         let base = if m.full.starts_with("gb:") { gb_dir.clone().unwrap_or_else(|| dir.clone()) } else { dir.clone() };
         m.files.iter().any(|f| match f.strip_prefix("dir:") { Some(d) => base.join(d).is_dir(), None => base.join(f).is_file() })
     });
+    if layeredfs {
+        if let Some(source) = &gb {
+            for record in &mut installed {
+                if record.full.starts_with("gb:") {
+                    record.enabled = gamebanana::layeredfs_enabled(&source.loader, &g.path, &exe_dir, &record.files);
+                }
+            }
+        }
+    }
     let others = if ts.is_some() { mods::others(&dir, &installed) } else { vec![] };
-    Ok(Some(ModsState { community, gamebanana, dir, installed, others }))
+    Ok(Some(ModsState { community, gamebanana, layeredfs, dir, installed, others }))
 }
 
 #[tauri::command]
@@ -8052,10 +8064,38 @@ async fn gb_install(app: AppHandle, st: State<'_, App>, id: String, mod_id: u64,
     if !gone.is_empty() {
         gamebanana::remove(&src.loader, &install, &exe_dir, u64::MAX, &gone, &others);
     }
-    let rec = mods::ModRec { full: key, name: d.name.clone(), version: if file.version.is_empty() { file.name.clone() } else { file.version.clone() }, files, dep: false };
+    let enabled = gamebanana::layeredfs_enabled(&src.loader, &install, &exe_dir, &files);
+    let rec = mods::ModRec { full: key, name: d.name.clone(), version: if file.version.is_empty() { file.name.clone() } else { file.version.clone() }, files, dep: false, enabled };
     st.lib.lock().unwrap().mods.entry(id.clone()).or_default().push(rec.clone());
     st.save();
     Ok(rec)
+}
+
+
+/// Turn one installed Mario Kart 7 LayeredFS mod on or off. Its files stay installed either way.
+#[tauri::command]
+async fn gb_mod_toggle(st: State<'_, App>, id: String, full: String, enabled: bool) -> Res<()> {
+    if st.running.lock().unwrap().contains_key(&id) {
+        return Err(Error::Msg("Close the game before changing its mods.".into()));
+    }
+    let _turn = mod_turn(&id).await;
+    let (source, install, exe_dir) = gb_source(&st, &id).await?;
+    if !matches!(&source.loader, gamebanana::Loader::LayeredFs { .. }) {
+        return Err(Error::Msg("This game doesn't support per-mod switches.".into()));
+    }
+    let record = st.lib.lock().unwrap().mods.get(&id)
+        .and_then(|list| list.iter().find(|record| record.full == full).cloned())
+        .ok_or_else(|| Error::Msg("That mod isn't installed.".into()))?;
+    gamebanana::set_layeredfs_enabled(&source.loader, &install, &exe_dir, &record.files, enabled)?;
+    {
+        let mut library = st.lib.lock().unwrap();
+        let saved = library.mods.get_mut(&id)
+            .and_then(|list| list.iter_mut().find(|record| record.full == full))
+            .ok_or_else(|| Error::Msg("That mod was removed while it was being changed.".into()))?;
+        saved.enabled = enabled;
+    }
+    st.save();
+    Ok(())
 }
 
 /// A game's mods change one at a time (installs and removals wait their turn), so two never
@@ -8113,7 +8153,7 @@ async fn mod_install(st: State<'_, App>, id: String, full: String) -> Res<Vec<mo
         let bytes = r.bytes().await?.to_vec();
         let d2 = dir.clone();
         let files = tokio::task::spawn_blocking(move || mods::unpack(&bytes, &d2)).await.map_err(|e| Error::Msg(e.to_string()))??;
-        done.push(mods::ModRec { full: p.full.clone(), name: p.name.clone(), version: p.version.clone(), files, dep });
+        done.push(mods::ModRec { full: p.full.clone(), name: p.name.clone(), version: p.version.clone(), files, dep, enabled: true });
         for d in &p.deps {
             todo.push((d.clone(), true));
         }
@@ -10196,7 +10236,7 @@ pub fn run() {
             convert_cancel, looks_info, set_look, look_picture, ui_data,
             reset_settings, tray::tray_words, tray::quit_launcher,
             download_history, cloud::saves_info, cloud::saves_status, cloud::saves_overview, cloud::saves_backup, cloud::saves_restore, cloud::saves_share, cloud::saves_set_place, cloud::saves_add_place, cloud::saves_remove_place, cloud::saves_open, saves_set_root, saves_open_root, missing_files, missing_made, dll_check, dll_aside, gpu_choice, prefer_fast_gpu, copy_check, wine_tools, deck_scores, latest_counts, team_notes, trending, ig_info, ig_view, usage::pc_specs, usage::recomp_request,
-            adopt::adopt_scan, adopt::migrate_scan, adopt::migrate_pick, adopt::adopt_pick, adopt::adopt_add, adopt::adopt_check, adopt::set_project, usage::usage_hello, usage::usage_event, usage::data_ids, usage::reset_ids, ping::usage_open, ping::usage_mode, usage::run_report, cloud::inbox, cloud::inbox_done, cloud::betas, cloud::beta_join, cloud::beta_leave, launcher_notes, scan_info, devtools::dev_add, devtools::add_any, devtools::dev_check, devtools::dev_starter, fs_places, fs_list, fs_extract, gb_mods, gb_mod, gb_install
+            adopt::adopt_scan, adopt::migrate_scan, adopt::migrate_pick, adopt::adopt_pick, adopt::adopt_add, adopt::adopt_check, adopt::set_project, usage::usage_hello, usage::usage_event, usage::data_ids, usage::reset_ids, ping::usage_open, ping::usage_mode, usage::run_report, cloud::inbox, cloud::inbox_done, cloud::betas, cloud::beta_join, cloud::beta_leave, launcher_notes, scan_info, devtools::dev_add, devtools::add_any, devtools::dev_check, devtools::dev_starter, fs_places, fs_list, fs_extract, gb_mods, gb_mod, gb_install, gb_mod_toggle
         ])
         .build(tauri::generate_context!())
         .expect("RecompLauncher couldn't start")

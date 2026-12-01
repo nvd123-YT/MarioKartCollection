@@ -118,7 +118,20 @@
         "macos": "*macos-arm64.zip"
       },
       "description": "Mario Kart 7 Recompiled, including its launcher setup profile, per-game settings, save paths and 3GX plugin support for projects such as CTGP-7.",
-      "blurb": "Mario Kart 7 Recompiled, including its launcher setup profile, per-game settings, save paths and 3GX plugin support for projects such as CTGP-7."
+      "blurb": "Mario Kart 7 Recompiled, including its launcher setup profile, per-game settings, save paths and 3GX plugin support for projects such as CTGP-7.",
+      "mods": {
+        "gamebanana": 5955,
+        "loader": "layeredfs",
+        "data": "mario-kart-7",
+        "title_ids": [
+          1125899907040768,
+          1125899907041024,
+          1125899907041280,
+          1125899907041792,
+          1125899907412992,
+          1125899907413248
+        ]
+      }
     },
     {
       "id": "mk8dx",

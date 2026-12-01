@@ -864,7 +864,7 @@
         "data": {
           "type": "string",
           "pattern": "^[A-Za-z0-9._ -]+$",
-          "description": "Your data folder's name (in AppData\\Local on Windows, ~/.config on Linux). Mods go in its mods folder, or in the game's own mods folder when portable.txt is there."
+          "description": "Your game's data folder name. NRM mods go in its mods folder; LayeredFS mods go in mods/<title ID>/<mod folder>. For layeredfs this should match the runtime's data directory."
         },
         "gamebanana": {
           "type": "integer",
@@ -875,9 +875,21 @@
           "enum": [
             "nrm",
             "otr",
-            "hmm"
+            "hmm",
+            "layeredfs"
           ],
-          "description": "How your game reads mods: nrm (.nrm files in the data folder's mods folder, needs 'data'), otr (.otr and .o2r files in a mods folder next to the executable) or hmm (Hedge Mod Manager mods with a mod.ini, needs 'user')."
+          "description": "How your game reads mods: nrm (.nrm files in the data folder's mods folder, needs 'data'), otr (.otr and .o2r files in a mods folder next to the executable), hmm (Hedge Mod Manager mods with a mod.ini, needs 'user'), or layeredfs (Nintendo 3DS LayeredFS folders under mods/<title ID>, needs 'data' and 'title_ids')."
+        },
+        "title_ids": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "minItems": 1,
+          "maxItems": 16,
+          "uniqueItems": true,
+          "description": "For layeredfs: the supported Nintendo 3DS title IDs as decimal integers. Every installed mod is placed under each listed title ID."
         },
         "user": {
           "type": "string",

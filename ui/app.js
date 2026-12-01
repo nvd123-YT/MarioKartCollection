@@ -3688,26 +3688,51 @@ async function removeMod(id, full) {
   delete modBusy[full];
   await loadMods(id, true);
 }
+async function toggleGbMod(id, full, enabled) {
+  if (modBusy[full]) return;
+  modBusy[full] = enabled ? 'on' : 'off';
+  render(true); if (window.tvRefresh) window.tvRefresh();
+  try {
+    await invoke('gb_mod_toggle', { id, full, enabled });
+    toast(enabled ? t('Mod enabled.') : t('Mod disabled.'));
+  } catch (e) { fail(e); }
+  delete modBusy[full];
+  await loadMods(id, true);
+}
 function modsTab(a) {
   const id = a.id, m = S.mods[id], inst = S.library[id];
   if (!m || m === 'loading') return `<div class="loading" style="padding:40px">${esc(t('Loading…'))}</div>`;
   const both = !!(m.community && m.gamebanana);
   const src = m.community && (!m.gamebanana || (S.modSrc[id] || 'ts') === 'ts') ? 'ts' : 'gb';
   const have = new Set((m.installed || []).map((x) => x.full));
-  const busy = (full) => modBusy[full] === 'in' ? (modProg[full] ? tf('Installing… {pct}%', { pct: modProg[full] }) : t('Installing…')) : t('Removing…');
+  const busy = (full) => {
+    const state = modBusy[full];
+    if (state === 'in') return modProg[full] ? tf('Installing… {pct}%', { pct: modProg[full] }) : t('Installing…');
+    if (state === 'on') return t('Turning on…');
+    if (state === 'off') return t('Turning off…');
+    return t('Removing…');
+  };
   const btn = (p) => modBusy[p.full] ? `<button type="button" class="btn sm" disabled>${esc(busy(p.full))}</button>`
     : have.has(p.full) ? `<button type="button" class="btn sm" data-act="mod-remove" data-id="${esc(id)}" data-full="${esc(p.full)}">${esc(t('Remove'))}</button>`
       : `<button type="button" class="btn sm main" data-act="mod-install" data-id="${esc(id)}" data-full="${esc(p.full)}"${inst ? '' : ` disabled title="${esc(t('Install the game first'))}"`}>${esc(t('Install'))}</button>`;
+  const layerToggle = (x) => modBusy[x.full]
+    ? `<button type="button" class="btn sm" disabled>${esc(busy(x.full))}</button>`
+    : `<button type="button" class="btn sm" data-act="gb-toggle" data-id="${esc(id)}" data-full="${esc(x.full)}" data-enabled="${x.enabled ? 'false' : 'true'}">${esc(t(x.enabled ? 'Turn off' : 'Turn on'))}</button>`;
+  const installedActions = (x) => m.layeredfs
+    ? `<div class="acts">${layerToggle(x)}${btn({ full: x.full })}</div>`
+    : btn({ full: x.full });
   const from = (x) => (String(x.full).startsWith('gb:') ? 'GameBanana' : 'Thunderstore');
   const mine = (m.installed || []);
   const yours = `<div class="card"><div class="sec-h" style="margin-bottom:8px"><h3>${esc(t('Your mods'))}</h3>${inst ? `<button type="button" class="btn" data-act="mods-folder" data-id="${esc(id)}">${esc(t('Open the mods folder'))}</button>` : ''}</div>
       ${!inst ? `<p class="muted" style="margin:0">${esc(t('Install the game first, then add mods here.'))}</p>`
         : mine.length || (m.others || []).length
           ? mine.filter((x) => !x.dep).map((x) => `<div class="set-row"><div class="k"><b>${esc(x.name)}</b><span>${esc(tf('Version {v} · from {source}', { v: x.version, source: from(x) }))}</span></div>${btn({ full: x.full })}</div>`).join('')
-            + mine.filter((x) => x.dep).map((x) => `<div class="set-row"><div class="k"><b>${esc(x.name)}</b><span>${esc(tf('Version {v} · another mod needs it', { v: x.version }))}</span></div>${btn({ full: x.full })}</div>`).join('')
+            + mine.filter((x) => x.dep).map((x) => `<div class="set-row"><div class="k"><b>${esc(x.name)}</b><span>${esc(tf('Version {v} · another mod needs it', { v: x.version }))}</span></div>${installedActions(x)}</div>`).join('')
             + (m.others || []).map((f) => `<div class="set-row"><div class="k"><b>${esc(f)}</b><span>${esc(t('Added by hand'))}</span></div></div>`).join('')
           : `<p class="muted" style="margin:0">${esc(t('No mods yet. Pick some below.'))}</p>`}
-      ${inst ? `<p class="muted" style="margin:12px 0 0;font-size:13px">${esc(m.gamebanana && !m.community ? t('Mods from GameBanana are turned on when they install. Take one out here to turn it off.') : t('Turn mods on and off, and change their options, in the game\'s own Mods menu.'))}</p>` : ''}</div>`;
+      ${inst ? `<p class="muted" style="margin:12px 0 0;font-size:13px">${esc(m.layeredfs
+        ? t('Turn each LayeredFS mod on or off here. Changes apply the next time Mario Kart 7 starts. CTGP .chpack downloads and .3gx plugins use their separate installers.')
+        : (m.gamebanana && !m.community ? t('Mods from GameBanana are turned on when they install. Take one out here to turn it off.') : t('Turn mods on and off, and change their options, in the game\'s own Mods menu.')))}</p>` : ''}</div>`;
   const pick = both ? `<div class="seg" role="radiogroup" aria-label="${esc(t('Where mods come from'))}"><button type="button" role="radio" aria-checked="${src === 'ts'}" data-act="mod-src" data-id="${esc(id)}" data-v="ts">Thunderstore</button><button type="button" role="radio" aria-checked="${src === 'gb'}" data-act="mod-src" data-id="${esc(id)}" data-v="gb">GameBanana</button></div>` : '';
   return `<div class="stack">${yours}${pick ? `<div class="mod-src">${pick}</div>` : ''}${src === 'ts' ? tsCard(a, m, btn) : gbCard(a, m)}</div>`;
 }
@@ -8543,6 +8568,7 @@ async function act(el, e) {
     case 'gb-retry': return gbLoad(id);
     case 'gb-open': return gbOpen(id, el.dataset.mod);
     case 'mod-remove': return removeMod(id, el.dataset.full);
+    case 'gb-toggle': return toggleGbMod(id, el.dataset.full, el.dataset.enabled === 'true');
     case 'mods-folder': return invoke('open_mods', { id }).catch(fail);
     case 'mods': if (S.view === 'game' && S.arg === id) return showTab('mods'); S.nextTab = 'mods'; return go('game', id);
     case 'looks': if (S.view === 'game' && S.arg === id) return showTab('looks'); S.nextTab = 'looks'; return go('game', id);
